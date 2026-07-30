@@ -7,7 +7,7 @@ defaults:
 
 create_contexts:
   n_contexts: 15000
-  contexts_save_path: "/output/contexts"
+  contexts_save_path: "./output/contexts"
 
   # extra for adapted synthetic
   embedding_size: 512
@@ -16,14 +16,14 @@ create_contexts:
   std_save_name: "std_elastic"
 
 checkpoint:
-  path: "./neg_prompt/trained_models/CASIA-IDiff-cpd25"
+  path: "./DM_CASIA_cpd25"
 
   global_step: null
   use_non_ema: false
 
 neg_prompt:
-  w: 1.0
-  is_adaptive_w: true
+  w: 0
+  is_adaptive_w: false
   is_reverse_adaptive: false
 
 sampling:
@@ -35,9 +35,9 @@ sampling:
   n_samples_per_context: 60 #50
 
   ddim_step: 200
-  is_ddim: false
-  root_dir: "/output"
-  method: "fc" # options: 'none', 'rand', 'cc', 'fc', 'mc', 'empty'
+  is_ddim: true
+  root_dir: "./output"
+  method: "none" # options: 'none', 'rand', 'cc', 'fc', 'mc', 'empty'
 
 align:
   just_resize_if_fail: True

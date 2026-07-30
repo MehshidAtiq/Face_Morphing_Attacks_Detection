@@ -52,9 +52,9 @@ class DiffusionSamplerLite(LightningLite):
         if train_cfg.latent_diffusion:
             # create VQGAN encoder and decoder for training in its latent space
             latent_encoder = VQEncoderInterface(
-                first_stage_config_path=os.path.join(".", "neg_prompt", "models", "autoencoder",
+                first_stage_config_path=os.path.join(".", "models", "autoencoder",
                                                      "first_stage_config.yaml"),
-                encoder_state_dict_path=os.path.join(".", "neg_prompt", "models", "autoencoder",
+                encoder_state_dict_path=os.path.join(".", "models", "autoencoder",
                                                      "first_stage_encoder_state_dict.pt")
             )
 
@@ -62,9 +62,9 @@ class DiffusionSamplerLite(LightningLite):
             del latent_encoder
 
             latent_decoder = VQDecoderInterface(
-                first_stage_config_path=os.path.join(".", "neg_prompt", "models", "autoencoder",
+                first_stage_config_path=os.path.join(".", "models", "autoencoder",
                                                      "first_stage_config.yaml"),
-                decoder_state_dict_path=os.path.join(".", "neg_prompt", "models", "autoencoder",
+                decoder_state_dict_path=os.path.join(".", "models", "autoencoder",
                                                      "first_stage_decoder_state_dict.pt")
             )
             latent_decoder = self.setup(latent_decoder)

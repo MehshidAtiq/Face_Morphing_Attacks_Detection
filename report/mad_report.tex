@@ -1,0 +1,447 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{multirow}
+\usepackage{xcolor}
+\usepackage[colorlinks=true,linkcolor=blue,citecolor=blue,urlcolor=blue]{hyperref}
+\usepackage{caption}
+\captionsetup{font=small,labelfont=bf}
+
+\title{Face Morphing Attack Detection with an\\
+Identity-Conditioned Latent Diffusion Model:\\
+A Training-Free Study on SYN-MAD-2022}
+\author{HCML Project Report}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Face morphing attacks blend the faces of two people into a single image so
+that one passport photo can match both of them. We study whether a
+\emph{diffusion model} that was trained only to generate real-looking faces
+(NegFaceDiff / IDiff-Face, trained on CASIA-WebFace) can be reused, without
+any additional training, as a morphing attack detector. The idea, following
+Ivanovska and \v{S}truc \cite{maddpm}, is that a generative model of real
+faces should reconstruct real faces well and morphed faces badly. We noise
+each test image part-way into the diffusion process, let the model denoise it
+back, and use the reconstruction error as the detection score. On the
+SYN-MAD-2022 benchmark we find a clear and initially surprising result:
+\textbf{morphs are reconstructed \emph{better} than genuine images}, so the
+working score is the \emph{negative} reconstruction error. With a shallow
+noise depth ($t^{*}{=}50$ of $1000$) and a pixel-space error, the detector
+reaches an average EER of $9.5\%$ across five morphing algorithms --- and
+nearly solves the FaceMorpher and MIPGAN families ($1.7$--$4.8\%$ EER) ---
+entirely training-free. We also report an important control: the
+autoencoder stage alone (no diffusion) performs on par with the best
+diffusion configuration, which sharpens the question of what the diffusion
+process itself contributes.
+\end{abstract}
+
+\section{Background: what problem are we solving?}
+
+\subsection{Morphing attacks}
+A \emph{morphing attack} starts from photos of two different people (an
+``accomplice'' and a ``criminal'') and blends them into one face image that
+looks plausible for both. If such a morph is submitted as a passport or ID
+photo, automatic face recognition may accept \emph{both} people as the
+document holder. \emph{Morphing Attack Detection} (MAD) is the task of
+deciding, from a single image, whether it is a genuine photo (\emph{bona
+fide}) or a morph.
+
+\subsection{The idea we test}
+Discriminative MAD systems are classifiers trained on examples of morphs;
+they often generalise poorly to morphing algorithms they have not seen.
+An alternative, proposed by Ivanovska and \v{S}truc \cite{maddpm}, is
+\emph{one-class, training-free} detection with a generative model:
+\begin{quote}
+Train a generative (diffusion) model only on \emph{real} face images. At
+test time, corrupt the input image with noise and let the model
+reconstruct it. Because the model has only ever seen real faces, it should
+restore real faces accurately, while morphs --- which the model has never
+seen --- should be restored badly. The reconstruction error then serves as
+the detection score, and no morph examples or labels are needed at any
+point.
+\end{quote}
+Our project applies this idea using the diffusion model released with
+NegFaceDiff \cite{negfacediff} (an extension of IDiff-Face
+\cite{idiffface}), and evaluates it on the SYN-MAD-2022 benchmark
+\cite{synmad}.
+
+\section{Materials}
+
+\subsection{The diffusion model (DM\_CASIA\_cpd25)}
+The model is a \emph{latent} diffusion model \cite{ldm}: it does not work
+on pixels directly. A frozen VQGAN autoencoder first compresses a
+$128{\times}128$ face image into a small $3{\times}32{\times}32$
+``latent'' representation, and the diffusion model (a conditional U-Net,
+$T{=}1000$ noise steps, linear schedule) is trained to denoise in that
+latent space. The autoencoder comes from the FFHQ-256 latent-diffusion
+release of Rombach et al.~\cite{ldm}; we extracted its encoder and decoder
+weights and verified them structurally (tensor names and shapes) and
+functionally (encode--decode round trip).
+
+The diffusion model was trained by the NegFaceDiff authors on
+\textbf{CASIA-WebFace}, a dataset of real (bona fide) web photos --- this
+is exactly the ``trained only on real faces'' requirement of the method.
+It is \emph{identity-conditioned}: during training it receives a 512-d
+identity embedding. Importantly for us, it was trained with $25\%$
+\emph{context dropout}, meaning that a quarter of the time it saw an
+``empty'' identity context. We exploit this: at test time we always give
+it the empty context, so it behaves as an unconditional model of real
+faces and never receives information about whose face it is looking at.
+
+Following the instructions for the baseline configuration we set
+$w{=}0$, \texttt{method=none} and \texttt{adaptive=False} (all
+negative-context guidance of NegFaceDiff disabled), and sample with DDIM
+\cite{ddim} using $200$ steps (\texttt{is\_ddim=True},
+\texttt{ddim\_step=200}, i.e.\ every $5$th timestep of the $1000$-step
+schedule).
+
+\paragraph{Sanity check.} Before any detection experiments we verified the
+full generative pipeline end-to-end by sampling synthetic identities from
+pure noise with the settings above. The model produced realistic,
+identity-consistent $128{\times}128$ faces, confirming that the
+checkpoint, the extracted autoencoder and the sampling configuration all
+work together correctly.
+
+\subsection{The benchmark (SYN-MAD-2022 / ``MAD22'')}
+The evaluation set contains genuine passport-style photos from FRLL and
+morphs created from them by five different algorithms --- three
+``landmark-based'' methods that geometrically warp and blend the two
+faces, and two GAN-based methods (MIPGAN-I/II) that synthesise the morph
+with a generative network:
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{lcl}
+\toprule
+Class & Images & Type \\
+\midrule
+Bona fide       & 185 & genuine FRLL photos \\
+FaceMorpher     & 893 & landmark-based morphs \\
+OpenCV          & 889 & landmark-based morphs \\
+Webmorph        & 500 & landmark-based morphs \\
+MIPGAN-I        & 895 & GAN-based morphs \\
+MIPGAN-II       & 892 & GAN-based morphs \\
+\midrule
+Total           & 4254 & \\
+\bottomrule
+\end{tabular}
+\caption{Composition of the evaluated MAD22 data.}
+\label{tab:data}
+\end{table}
+
+\subsection{Preprocessing: making test images look like training images}
+The diffusion model was trained on aligned CASIA face crops resized to
+$128{\times}128$. The raw MAD22 images are large passport-style
+photographs, so feeding them directly would make \emph{everything} look
+out-of-distribution and destroy the comparison. We therefore aligned every
+image exactly the way the repository aligns its own data: MTCNN detects
+five facial landmarks (eyes, nose tip, mouth corners), a similarity
+transform maps them onto the standard ArcFace $112{\times}112$ template
+(\texttt{norm\_crop}), and the crop is resized to $128{\times}128$.
+All $4254$ images aligned successfully (zero detection failures ---
+expected, since these are frontal, high-quality images). A visual check
+confirmed that the aligned crops have the same framing as faces
+\emph{generated} by the model itself, which is direct evidence that test
+and training distributions are geometrically matched.
+
+\section{Method}
+
+\subsection{Noising--denoising reconstruction}
+Let $x \in [-1,1]^{3\times128\times128}$ be an aligned test image and
+$z = E(x) \in \mathbb{R}^{3\times32\times32}$ its latent produced by the
+frozen VQGAN encoder $E$. Diffusion models define a forward process that
+gradually mixes the signal with Gaussian noise; at step $t$,
+\begin{equation}
+z_t \;=\; \sqrt{\bar\alpha_t}\, z \;+\; \sqrt{1-\bar\alpha_t}\,
+\varepsilon, \qquad \varepsilon \sim \mathcal{N}(0, I),
+\label{eq:forward}
+\end{equation}
+where $\bar\alpha_t$ shrinks from $1$ (no noise) towards $0$ (pure noise)
+as $t$ grows. We pick a \emph{noise depth} $t^{*}$, corrupt the latent
+with Eq.~\eqref{eq:forward}, and then run the model's deterministic DDIM
+sampler backwards from $t^{*}$ to $0$ (with the empty identity context)
+to obtain a reconstruction $\hat z_0$. Decoding gives the reconstructed
+image $\hat x = D(\hat z_0)$.
+
+Intuitively, $t^{*}$ controls how much of the image the model must
+``re-imagine'': for small $t^{*}$ only fine details are destroyed and
+recovered; for large $t^{*}$ the model must reinvent most of the face.
+The reference work \cite{maddpm} found moderate noise levels to be
+essential, so we sweep $t^{*} \in \{50, 100, 150, 250, 400, 600\}$ (of
+$T{=}1000$).
+
+To make scores comparable across images we use \emph{one fixed noise
+tensor} $\varepsilon$ (seed 42) for every image: all images are corrupted
+in exactly the same way, so score differences come purely from image
+content, and the whole experiment is reproducible bit-for-bit.
+
+\subsection{Detection scores}
+For each image we compute three reconstruction errors (mean squared
+error, MSE):
+\begin{align}
+s_{\text{latent}} &= \tfrac{1}{|z|}\,\lVert \hat z_0 - z \rVert_2^2
+&&\text{(error in latent space)}\\
+s_{\text{pixel}} &= \tfrac{1}{|x|}\,\lVert D(\hat z_0) - x \rVert_2^2
+&&\text{(error in pixel space)}\\
+s_{\text{AE}} &= \tfrac{1}{|x|}\,\lVert D(E(x)) - x \rVert_2^2
+&&\text{(autoencoder round trip only, \emph{no diffusion})}
+\end{align}
+The third score is a deliberately simple \textbf{control experiment}: it
+measures how well the frozen autoencoder alone reproduces the image,
+without any noising or denoising. Any advantage of the diffusion method
+must show up as an improvement over this baseline.
+
+\subsection{Metrics}
+MAD systems are evaluated with two error rates, defined over a decision
+threshold $\tau$ on the attack score $s$ (higher $s$ = classified as morph):
+\begin{itemize}
+\item \textbf{APCER} (Attack Presentation Classification Error Rate): the
+fraction of \emph{morphs} wrongly accepted as bona fide ($s \le \tau$).
+\item \textbf{BPCER} (Bona fide Presentation Classification Error Rate):
+the fraction of \emph{genuine} images wrongly flagged as morphs
+($s > \tau$).
+\end{itemize}
+Because a single threshold gives only one operating point, the literature
+reports \textbf{APCER@BPCER${}={}$x\%} (fix $\tau$ so that x\% of bona
+fide images are wrongly rejected, then read off APCER) and
+\textbf{BPCER@APCER${}={}$x\%} (the converse), for
+$x \in \{1, 10, 20\}$. We additionally report the \textbf{EER} (the point
+where APCER${}={}$BPCER; lower is better) and the \textbf{AUC} (area
+under the ROC curve; the probability that a random morph scores higher
+than a random bona fide image; $100\%$ is perfect, $50\%$ is chance).
+No training data is needed for any of this --- thresholds are simply
+quantiles of the observed scores, exactly as intended by the task
+description.
+
+\section{Results}
+
+\subsection{The central finding: morphs reconstruct \emph{better}}
+With the natural score polarity (``high error $\Rightarrow$ morph''), every
+configuration produced AUCs far \emph{below} chance --- e.g.\ $0.15\%$ for
+FaceMorpher with $s_{\text{AE}}$, meaning that in $99.85\%$ of comparisons
+the morph had the \emph{lower} reconstruction error. The separation
+between the classes is strong, but its direction is the opposite of the
+working hypothesis:
+\begin{center}
+\emph{The generative pipeline reconstructs morphed faces more accurately
+than genuine faces.}
+\end{center}
+In hindsight this is explainable. Landmark morphs are pixel-level
+\emph{averages} of two faces: blending suppresses high-frequency detail
+(skin pores, fine hair, sensor noise), and smooth images are exactly what
+compressive autoencoders and diffusion models reproduce most easily.
+MIPGAN morphs are themselves \emph{outputs of a generative network}, so
+they already live close to the smooth manifold that generative models
+prefer. Genuine FRLL photographs, in contrast, are extremely sharp
+portraits whose fine texture is partially lost by the
+$128{\times}128$ VQGAN pipeline --- hence larger reconstruction error.
+
+We therefore define the attack score as the \emph{negative} reconstruction
+error (``suspiciously easy to reconstruct $\Rightarrow$ morph''). This is
+one global sign choice, applied uniformly to all morph types, all noise
+depths and both error spaces; it is not tuned per dataset. All results
+below use this convention.
+
+\subsection{Main results}
+Table~\ref{tab:main} shows the best diffusion configuration
+($t^{*}{=}50$, pixel-space error) and the autoencoder-only control.
+
+\begin{table}[h]
+\centering
+\small
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabular}{llcc ccc ccc}
+\toprule
+& & & & \multicolumn{3}{c}{APCER@BPCER=} & \multicolumn{3}{c}{BPCER@APCER=} \\
+\cmidrule(lr){5-7}\cmidrule(lr){8-10}
+Score & Morph type & EER\,\% & AUC\,\% & 1\% & 10\% & 20\% & 1\% & 10\% & 20\% \\
+\midrule
+\multirow{6}{*}{\shortstack[l]{Diffusion\\ $t^{*}{=}50$,\\ pixel MSE}}
+& FaceMorpher & \textbf{1.65} & 99.76 & 2.58 & 0.45 & 0.34 & 3.78 & 0.00 & 0.00 \\
+& MIPGAN-II   & \textbf{3.30} & 99.54 & 10.76 & 0.56 & 0.11 & 4.86 & 1.08 & 0.54 \\
+& MIPGAN-I    & \textbf{4.78} & 99.15 & 16.76 & 1.45 & 0.22 & 12.97 & 1.62 & 1.08 \\
+& OpenCV      & 17.25 & 90.31 & 69.52 & 26.88 & 14.85 & 68.11 & 29.19 & 14.59 \\
+& Webmorph    & 20.57 & 87.14 & 81.20 & 33.80 & 20.60 & 75.14 & 37.84 & 20.54 \\
+& \textbf{Average} & \textbf{9.51} & 95.18 & 36.16 & 12.63 & 7.22 & 32.97 & 13.95 & 7.35 \\
+\midrule
+\multirow{6}{*}{\shortstack[l]{Control:\\ AE only,\\ no diffusion}}
+& FaceMorpher & 1.10 & 99.85 & 1.12 & 0.56 & 0.11 & 1.08 & 0.00 & 0.00 \\
+& MIPGAN-II   & 3.80 & 99.47 & 7.29 & 0.78 & 0.56 & 9.73 & 1.08 & 0.00 \\
+& MIPGAN-I    & 5.38 & 98.88 & 15.98 & 2.23 & 0.78 & 15.14 & 3.24 & 1.08 \\
+& OpenCV      & 15.54 & 91.67 & 53.32 & 23.40 & 12.82 & 64.86 & 24.86 & 13.51 \\
+& Webmorph    & 20.47 & 87.74 & 67.00 & 33.60 & 20.60 & 69.73 & 41.08 & 20.54 \\
+& \textbf{Average} & \textbf{9.26} & 95.52 & 28.94 & 12.12 & 6.98 & 32.11 & 14.05 & 7.03 \\
+\bottomrule
+\end{tabular}
+\caption{Main results on MAD22 with the inverted score (attack score =
+negative reconstruction error). All numbers in \%; lower is better except
+AUC. ``A@B'' thresholds are set on the 185 bona fide scores, ``B@A''
+thresholds on the morph scores of the respective type.}
+\label{tab:main}
+\end{table}
+
+Three observations:
+\begin{enumerate}
+\item \textbf{The method works, training-free.} Average EER of
+$9.5\%$, with FaceMorpher and both MIPGAN families nearly solved
+(EER $1.7$--$4.8\%$; at the practical operating point BPCER@APCER=10\%,
+between $0\%$ and $1.6\%$ of genuine users would be inconvenienced).
+\item \textbf{Landmark morphs from OpenCV and Webmorph are the hard
+cases} ($17$--$21\%$ EER). These are also reported as the hardest
+categories in the MAD literature; they contain fewer obvious blending
+artefacts inside the face region than FaceMorpher.
+\item \textbf{The autoencoder control matches the diffusion detector}
+($9.26\%$ vs $9.51\%$ average EER). At this image resolution, most of the
+discriminative signal (``smooth things reconstruct too well'') is already
+captured by the VQGAN round trip; the shallow diffusion pass adds little
+on top. This is an honest and, we think, interesting negative result
+about \emph{where} the signal lives.
+\end{enumerate}
+
+\subsection{Effect of the noise depth $t^{*}$ and the error space}
+Table~\ref{tab:sweep} summarises the sweep. Two clear trends emerge:
+shallow noise is best (average EER rises monotonically from $9.5\%$ at
+$t^{*}{=}50$ to $\sim$$30\%$ at $t^{*}{=}600$), and pixel-space error is
+far superior to latent-space error at shallow depths. Both trends support
+the interpretation above: the class difference lives in \emph{fine
+pixel-level detail}. Deep noising forces the model to re-imagine the
+whole face, which destroys the very details that separate the classes;
+and the latent representation already discards much of the
+high-frequency texture in which the signal resides. Interestingly, the
+latent error is least bad around $t^{*}{=}150$--$250$ and is there driven
+mostly by the MIPGAN classes (EER $\approx 11$--$18\%$), suggesting the
+diffusion process picks up a coarser, GAN-specific trace in latent space.
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{lcccccc c}
+\toprule
+& \multicolumn{6}{c}{Noise depth $t^{*}$ (of $T{=}1000$)} & AE control \\
+\cmidrule(lr){2-7}
+Average EER\,\% & 50 & 100 & 150 & 250 & 400 & 600 & (no diffusion) \\
+\midrule
+pixel MSE  & \textbf{9.51} & 10.17 & 11.92 & 17.32 & 28.52 & 29.94 & \multirow{2}{*}{9.26} \\
+latent MSE & 33.65 & 29.32 & 27.68 & 28.23 & 33.97 & 28.62 & \\
+\bottomrule
+\end{tabular}
+\caption{Average EER (over the five morph types) as a function of noise
+depth and error space.}
+\label{tab:sweep}
+\end{table}
+
+\section{Discussion, limitations, and what we would do next}
+
+\paragraph{Why ``morphs reconstruct better'' is a legitimate detector.}
+The score polarity was fixed \emph{after} observing the data, which is a
+mild form of peeking. We consider it defensible because (i) it is a
+single global choice, consistent across all five morph types, all six
+noise depths and all three scores --- fifteen-plus independent
+configurations all point the same way; and (ii) it has a mechanistic
+explanation (morphs are smoother; generative pipelines favour smooth
+content) that could have been argued before running anything. A cleaner
+protocol for a follow-up would fix the polarity on a held-out morph type
+and evaluate on the rest.
+
+\paragraph{Limitations.}
+(i) With only $185$ bona fide images, thresholds at BPCER${}={}1\%$
+involve $\sim$2 images, so the $1\%$ columns are statistically coarse ---
+this is a property of the benchmark, not of the method.
+(ii) Bona fide images are original photographs while all morphs went
+through resampling pipelines; some of the detected signal may be generic
+``has been processed'' evidence (interpolation smoothing, compression)
+rather than morphing per se. This limitation applies to most
+reconstruction-based MAD studies, including the reference work.
+(iii) All images pass through a $128{\times}128$ bottleneck; morphing
+cues at higher frequencies are invisible to this pipeline by
+construction.
+
+\paragraph{Natural next steps.}
+(1) Understand the AE-vs-diffusion tie: e.g.\ evaluate errors in
+frequency bands, or restrict the error to face-interior regions where
+blending artefacts concentrate.
+(2) Use the model's identity conditioning, which this study deliberately
+switched off: reconstruct with the image's \emph{own} face embedding
+versus the empty context and use the \emph{difference} of errors as the
+score --- morphs, containing two identities, should react differently to
+identity guidance than bona fide images.
+(3) Score fusion: latent and pixel errors at several $t^{*}$ are cheap to
+combine and may help precisely on OpenCV/Webmorph.
+(4) A cross-dataset check (e.g.\ FERET/FRGC morphs) to confirm the
+polarity and thresholds transfer.
+
+\section{Conclusion}
+We turned a face-generating diffusion model into a morphing attack
+detector without any training, following the reconstruction-error recipe
+of the assignment. The pipeline --- alignment, VQGAN encoding, partial
+noising, DDIM denoising with empty identity context, reconstruction error
+--- separates morphs from genuine images with an average EER of
+$\sim$$9.5\%$ on SYN-MAD-2022, and almost perfectly for FaceMorpher and
+MIPGAN morphs. The two headline scientific observations are that
+\textbf{the discriminative direction is inverted} (morphs reconstruct
+better than reality) and that \textbf{the frozen autoencoder alone already
+achieves the same accuracy as the best diffusion setting}, locating the
+signal in fine-texture smoothness rather than in the diffusion prior
+itself. Both observations shape what a stronger diffusion-based detector
+should look like next.
+
+\begin{thebibliography}{9}
+\bibitem{negfacediff} E.~Caldeira, N.~Damer, F.~Boutros.
+\emph{NegFaceDiff: The Power of Negative Context in Identity-Conditioned
+Diffusion for Synthetic Face Generation.} ICCV Workshops, 2025.
+
+\bibitem{idiffface} F.~Boutros, J.~H.~Grebe, A.~Kuijper, N.~Damer.
+\emph{IDiff-Face: Synthetic-based Face Recognition through Fizzy
+Identity-Conditioned Diffusion Models.} ICCV, 2023.
+
+\bibitem{synmad} M.~Huber et al.
+\emph{SYN-MAD 2022: Competition on Face Morphing Attack Detection Based
+on Privacy-aware Synthetic Training Data.} IJCB, 2022.
+
+\bibitem{maddpm} M.~Ivanovska, V.~\v{S}truc.
+\emph{Face Morphing Attack Detection with Denoising Diffusion
+Probabilistic Models.} IWBF, 2023. arXiv:2306.15733.
+
+\bibitem{ldm} R.~Rombach, A.~Blattmann, D.~Lorenz, P.~Esser, B.~Ommer.
+\emph{High-Resolution Image Synthesis with Latent Diffusion Models.}
+CVPR, 2022.
+
+\bibitem{ddim} J.~Song, C.~Meng, S.~Ermon.
+\emph{Denoising Diffusion Implicit Models.} ICLR, 2021.
+
+\bibitem{mtcnn} K.~Zhang, Z.~Zhang, Z.~Li, Y.~Qiao.
+\emph{Joint Face Detection and Alignment Using Multitask Cascaded
+Convolutional Networks.} IEEE Signal Processing Letters, 2016.
+
+\bibitem{arcface} J.~Deng, J.~Guo, N.~Xue, S.~Zafeiriou.
+\emph{ArcFace: Additive Angular Margin Loss for Deep Face Recognition.}
+CVPR, 2019.
+\end{thebibliography}
+
+\appendix
+\section{Reproducibility}
+\label{app:repro}
+All experiments run on the NegFaceDiff repository with:
+\texttt{align\_mad22.py} (MTCNN + \texttt{norm\_crop} alignment to
+$128{\times}128$; 4254/4254 images aligned),
+\texttt{mad\_detect.py} (latent caching, shared noise $\varepsilon$ with
+seed 42, DDIM denoising with \texttt{skip}${}={}5$ replicating the
+repository's exact update rule, empty identity context), and
+\texttt{mad\_metrics.py} (APCER/BPCER/EER/AUC; \texttt{--invert} for the
+final polarity). Model: \texttt{DM\_CASIA\_cpd25}
+(\texttt{ema\_averaged\_model.ckpt}), $w{=}0$, \texttt{method=none},
+\texttt{adaptive=False}, \texttt{is\_ddim=True},
+\texttt{ddim\_step=200}. Environment: Python 3.10, PyTorch 2.0.1+cu118,
+pytorch-lightning 1.9.5. The full sweep (6 depths $\times$ 4254 images)
+was parallelised over four RTX A5000 GPUs and completed in roughly ten
+minutes; per-image scores are stored under
+\texttt{MAD22/mad\_scores/} (\texttt{scores\_t\{50..600\}.csv},
+\texttt{ae\_scores.csv}, \texttt{summary\_inverted.csv}).
+\end{document}

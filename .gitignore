@@ -1,0 +1,23 @@
+# --- datasets & downloaded archives ---
+*.zip
+MAD22/
+DM_CASIA_cpd25/
+
+# --- model weights / checkpoints ---
+*.pt
+*.pth
+*.ckpt
+
+# --- generated samples, contexts, scores ---
+output/
+
+# --- python ---
+__pycache__/
+*.py[cod]
+*.egg-info/
+.ipynb_checkpoints/
+
+# --- editors / OS ---
+.vscode/
+.idea/
+.DS_Store
