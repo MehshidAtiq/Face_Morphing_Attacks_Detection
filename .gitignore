@@ -20,6 +20,12 @@ weights/
 *.blg
 report/*.log
 
+# --- report drafts: only the final report is tracked ---
+report/*.tex
+report/*.pdf
+!report/report_final.tex
+!report/report_final.pdf
+
 # --- generated samples, contexts, scores ---
 output/
 

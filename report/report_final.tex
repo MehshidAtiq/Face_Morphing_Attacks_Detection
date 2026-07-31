@@ -1,0 +1,259 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=2.0cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{multirow}
+\usepackage{xcolor}
+\usepackage{microtype}
+\usepackage{titlesec}
+\usepackage{float}
+\usepackage[colorlinks=true,linkcolor=blue,citecolor=blue,urlcolor=blue]{hyperref}
+\usepackage{caption}
+\captionsetup{font=footnotesize,labelfont=bf,skip=3pt}
+\titlespacing*{\section}{0pt}{5.0ex plus 0.5ex minus 0.3ex}{1.8ex}
+\titlespacing*{\subsection}{0pt}{4.0ex plus 0.4ex minus 0.2ex}{1.3ex}
+
+% Compact spacing to keep the main report within four pages.
+\setlength{\textfloatsep}{8pt plus 2pt minus 2pt}
+\setlength{\floatsep}{7pt plus 2pt minus 2pt}
+\setlength{\intextsep}{7pt plus 2pt minus 2pt}
+\setlength{\abovedisplayskip}{7pt plus 2pt minus 2pt}
+\setlength{\belowdisplayskip}{7pt plus 2pt minus 2pt}
+\setlength{\abovedisplayshortskip}{5pt plus 2pt minus 2pt}
+\setlength{\belowdisplayshortskip}{5pt plus 2pt minus 2pt}
+
+\title{Training-Free Face Morphing Attack Detection with an\\
+Identity-Conditioned Latent Diffusion Model}
+\author{HCML Project Report}
+\date{\today}
+
+\begin{document}
+\maketitle
+\vspace{-1.5em}
+
+\begin{abstract}
+This report investigates whether a diffusion model trained for synthetic face generation can be reused for face morphing attack detection without any task-specific training. Each image from SYN-MAD-2022 is aligned, encoded into a VQGAN latent, partially noised to a selected timestep $t^{*}$, and reconstructed with DDIM from that same timestep. Detection is then based on reconstruction error. We compare identity conditioning, using a $512$-dimensional ElasticFace-Arc embedding of the input, with an empty-context control. The results contradict the initial hypothesis. Morphs are reconstructed more accurately than bona fide images, so lower reconstruction error indicates an attack. At $t^{*}{=}50$, identity conditioning gives an average EER of $9.63\%$, compared with $9.51\%$ for the empty context. The autoencoder-only baseline performs best with $9.26\%$ EER. Identity conditioning therefore does not improve reconstruction-based detection and becomes increasingly harmful at deeper noise levels. However, the difference between identity-conditioned and empty-context errors produces an identity-reaction score with $68.61\%$ AUC. Overall, the strongest signal comes from reconstruction smoothness in the autoencoder rather than from identity guidance or deep diffusion denoising.
+\end{abstract}
+\vspace{-0.8em}
+
+\section{Introduction}
+A face morph combines the appearance of two people into a single image that can be accepted by a face-recognition system as either contributor. Morphing Attack Detection, or MAD, aims to determine whether a presented image is bona fide or morphed. Many existing MAD systems are trained directly on morph examples and can lose accuracy when the morphing method at test time differs from those seen during training. This motivates training-free generative approaches in which a model trained only on genuine faces is used to reconstruct an input image. If bona fide faces are reconstructed more faithfully than unseen morphs, reconstruction error can act as a detection score without requiring morph labels \cite{maddpm}.
+
+We test this idea using a pretrained identity-conditioned latent diffusion model on SYN-MAD-2022. The model accepts an explicit face-identity embedding during denoising. Since a morph blends information from two identities, we investigate whether conditioning reconstruction on the input's own identity makes morphs harder to reconstruct. The identity-conditioned detector is compared with an empty-context control and an autoencoder-only baseline.
+
+\section{Materials}
+
+\subsection{Pre-trained model}
+We use the \texttt{DM\_CASIA\_cpd25} checkpoint from the NegFaceDiff repository with negative-context guidance disabled. This reduces the generator to IDiff-Face \cite{idiffface}, rather than the NegFaceDiff sampling strategy \cite{negfacediff}. The model was pretrained on CASIA-WebFace for face generation and was never trained for MAD. A frozen VQGAN maps each aligned $128{\times}128$ image to a $3{\times}32{\times}32$ latent, and a conditional U-Net performs denoising over $T{=}1000$ diffusion steps \cite{ldm}. Identity is supplied through a $512$-dimensional context vector.
+
+\subsection{Identity encoder}
+Each aligned face is resized to $112{\times}112$ and encoded with ElasticFace-Arc IResNet-100 \cite{elasticface}, the model used to construct the diffusion training contexts. The $512$-dimensional feature is L2-normalized and supplied at every DDIM step. Latents and identity embeddings are cached before reconstruction.
+
+\subsection{Dataset and preprocessing}
+SYN-MAD-2022 \cite{synmad} contains $185$ bona fide FRLL images and $4069$ morphs produced by five morphing algorithms. Table~\ref{tab:data} summarizes the evaluated data. All $4254$ images are aligned using MTCNN landmarks \cite{mtcnn} and the ArcFace \texttt{norm\_crop} transform. They are then resized to $128{\times}128$ to match the diffusion model input.
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{lcl}
+\toprule
+Class & Images & Type \\
+\midrule
+Bona fide   & 185 & genuine FRLL photographs \\
+FaceMorpher & 893 & landmark-based morphs \\
+OpenCV      & 889 & landmark-based morphs \\
+Webmorph    & 500 & landmark-based morphs \\
+MIPGAN-I    & 895 & GAN-based morphs \\
+MIPGAN-II   & 892 & GAN-based morphs \\
+\midrule
+Total       & 4254 & \\
+\bottomrule
+\end{tabular}
+\caption{Composition of the evaluated SYN-MAD-2022 subset.}
+\label{tab:data}
+\end{table}
+
+\section{Method}
+
+\subsection{Partial noising and timestep-matched reconstruction}
+Let $x\in[-1,1]^{3\times128\times128}$ denote an aligned image and let $z=E(x)$ be its VQGAN latent. The latent is corrupted to a selected noise depth $t^{*}$ using
+\begin{equation}
+z_{t^{*}} = \sqrt{\bar\alpha_{t^{*}}}\,z + \sqrt{1-\bar\alpha_{t^{*}}}\,\varepsilon,
+\qquad \varepsilon\sim\mathcal{N}(0,I).
+\label{eq:forward}
+\end{equation}
+A fixed noise tensor generated with seed 42 is shared across all images. Reverse sampling starts from the same timestep $t^{*}$ and proceeds to zero, so reconstruction begins from the actual corruption level rather than from the full diffusion horizon. We use deterministic DDIM \cite{ddim} with stride five. The main sweep covers $t^{*}\in\{50,100,150,250,400,600\}$, with deeper timesteps used only to examine near-full noise.
+
+The two reconstruction settings differ only in their conditioning input:
+\[
+\text{Empty: }\hat z_0=\mathrm{DDIM}(z_{t^{*}},c{=}\varnothing),\qquad
+\text{Identity: }\hat z_0=\mathrm{DDIM}(z_{t^{*}},c{=}f_{\mathrm{ElasticArc}}(x)).
+\]
+Both settings use the same checkpoint, image order, noise, schedule, decoder, and scoring procedure.
+
+\subsection{Scores and metrics}
+We measure reconstruction error in image and latent space, and we include the autoencoder reconstruction as the zero-noise baseline:
+\begin{equation}
+\begin{aligned}
+e_{\text{pixel}} &= \frac{1}{|x|}\lVert D(\hat z_0)-x\rVert_2^2,\\
+e_{\text{latent}} &= \frac{1}{|z|}\lVert \hat z_0-z\rVert_2^2,\\
+e_{\text{AE}} &= \frac{1}{|x|}\lVert D(E(x))-x\rVert_2^2.
+\end{aligned}
+\end{equation}
+The autoencoder score is the limit as $t^{*}$ approaches zero, since no diffusion corruption or denoising is applied. We also define the identity-reaction score as $s_{\Delta}=e_{\text{ident}}-e_{\text{empty}}$. This score measures how much the reconstruction error changes when identity guidance is introduced.
+
+We report Equal Error Rate and ROC Area Under the Curve. EER is lower when the two classes are separated more cleanly, while AUC is better when it is closer to $100\%$. We also report APCER at fixed BPCER and BPCER at fixed APCER values of $1\%$, $10\%$, and $20\%$. All thresholds come directly from the test scores and no MAD training data is used.
+
+\section{Results}
+
+\subsection{Noise depth and identity conditioning}
+Table~\ref{tab:sweep} reports the mean EER over the five morphing algorithms. Pixel error is strongest at shallow noise and degrades as $t^{*}$ increases. At $t^{*}{=}50$, the empty and identity contexts obtain $9.51\%$ and $9.63\%$ EER. By $t^{*}{=}600$, these rise to $29.94\%$ and $38.90\%$. Latent error is much weaker at shallow depths and offers no advantage over pixel error.
+
+\begin{table}[t]
+\centering\scriptsize
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{llcccccccccc}
+\toprule
+& & \multicolumn{10}{c}{Noise depth $t^{*}$}\\
+\cmidrule(lr){3-12}
+Score & Context & 50 & 100 & 150 & 250 & 400 & 600 & 700 & 800 & 900 & 995 \\
+\midrule
+\multirow{2}{*}{Pixel EER}
+& Empty    & 9.51 & 10.17 & 11.92 & 17.32 & 28.52 & 29.94 & 51.33 & 37.64 & 41.75 & 43.98 \\
+& Identity & 9.63 & 10.39 & 12.62 & 20.08 & 31.45 & 38.90 & 45.07 & 40.76 & 42.63 & 45.29 \\
+\midrule
+\multirow{2}{*}{Latent EER}
+& Empty    & 33.65 & 29.32 & 27.68 & 28.23 & 33.97 & 28.62 & 48.11 & 27.90 & 37.35 & 38.14 \\
+& Identity & 32.87 & 29.51 & 28.77 & 30.36 & 34.61 & 35.44 & 42.74 & 37.51 & 36.08 & 37.08 \\
+\bottomrule
+\end{tabular}}
+\caption{Average EER in percent over the five morphing algorithms. Lower values are better. Deep-noise results become unstable as both contexts move toward chance performance.}
+\label{tab:sweep}
+\end{table}
+
+\subsection{Score polarity}
+Raw reconstruction error gives AUC below $50\%$ in every setting, meaning that morphs usually reconstruct better than bona fide images. We therefore use the global attack score $s_{\text{attack}}=-e$. A likely explanation is that morphing suppresses fine texture and produces smoother images that the low-resolution VQGAN can reproduce more easily. The polarity does not reverse near full noise. At $t^{*}{=}995$, pixel EER is still close to chance at $43.98\%$ for the empty context and $45.29\%$ for identity conditioning.
+
+\begin{table}[t]
+\centering\scriptsize
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{llcc ccc ccc}
+\toprule
+& & & & \multicolumn{3}{c}{APCER@BPCER} & \multicolumn{3}{c}{BPCER@APCER} \\
+\cmidrule(lr){5-7}\cmidrule(lr){8-10}
+Config & Morph type & EER & AUC & 1\% & 10\% & 20\% & 1\% & 10\% & 20\% \\
+\midrule
+\multirow{6}{*}{\shortstack[l]{Identity\\$t^{*}{=}50$\\pixel}}
+& FaceMorpher & 1.59 & 99.72 & 3.25 & 0.45 & 0.34 & 4.86 & 0.00 & 0.00 \\
+& MIPGAN-I    & 4.89 & 99.13 & 18.44 & 1.23 & 0.22 & 10.81 & 1.62 & 1.08 \\
+& MIPGAN-II   & 4.35 & 99.48 & 12.44 & 0.56 & 0.11 & 4.86 & 1.62 & 0.54 \\
+& OpenCV      & 17.31 & 90.33 & 71.77 & 25.08 & 15.52 & 68.11 & 28.65 & 14.05 \\
+& Webmorph    & 20.00 & 87.42 & 82.60 & 32.80 & 19.40 & 75.68 & 37.84 & 19.46 \\
+& \textbf{Average} & 9.63 & 95.22 & 37.70 & 12.02 & 7.12 & 32.86 & 13.95 & 7.03 \\
+\midrule
+\multirow{6}{*}{\shortstack[l]{AE only\\$t^{*}{=}0$}}
+& FaceMorpher & 1.10 & 99.85 & 1.12 & 0.56 & 0.11 & 1.08 & 0.00 & 0.00 \\
+& MIPGAN-I    & 5.38 & 98.88 & 15.98 & 2.23 & 0.78 & 15.14 & 3.24 & 1.08 \\
+& MIPGAN-II   & 3.80 & 99.47 & 7.29 & 0.78 & 0.56 & 9.73 & 1.08 & 0.00 \\
+& OpenCV      & 15.54 & 91.67 & 53.32 & 23.40 & 12.82 & 64.86 & 24.86 & 13.51 \\
+& Webmorph    & 20.47 & 87.74 & 67.00 & 33.60 & 20.60 & 69.73 & 41.08 & 20.54 \\
+& \textbf{Average} & 9.26 & 95.52 & 28.94 & 12.11 & 6.97 & 32.11 & 14.05 & 7.03 \\
+\bottomrule
+\end{tabular}}
+\caption{Inverted-score results at the best diffusion depth and for the autoencoder baseline. All values are percentages. Lower EER is better, while higher AUC is better.}
+\label{tab:main}
+\end{table}
+
+\subsection{Detection performance at the best depth}
+Table~\ref{tab:main} gives detailed results at $t^{*}{=}50$. FaceMorpher and both MIPGAN variants are detected reliably, while OpenCV and Webmorph are much harder. Identity conditioning reaches $9.63\%$ EER and $95.22\%$ AUC. The autoencoder is slightly better at $9.26\%$ EER and $95.52\%$ AUC, and the empty context also has a lower EER. Explicit identity guidance therefore provides no consistent advantage.
+
+\subsection{Reaction to identity guidance}
+Table~\ref{tab:react} isolates the effect of identity guidance under the natural assumption that higher error should indicate a morph. Identity conditioning raises the raw AUC as noise increases, from $23.65\%$ to $34.89\%$ at $t^{*}{=}600$, but it never reverses the overall polarity. The identity-reaction score captures this effect more directly and peaks at $68.61\%$ AUC at $t^{*}{=}250$. Morphs therefore react more strongly to identity guidance than bona fide images, although this cue remains much weaker than the inverted reconstruction score.
+
+\begin{table}[H]
+\centering\small
+\setlength{\tabcolsep}{6pt}
+\begin{tabular}{lcccccc}
+\toprule
+Noise depth $t^{*}$ & 50 & 100 & 150 & 250 & 400 & 600 \\
+\midrule
+Recon. AUC, empty    & 4.82 & 5.72 & 7.40 & 11.56 & 21.01 & 23.65 \\
+Recon. AUC, identity & 4.78 & 5.76 & 7.64 & 13.74 & 26.36 & 34.89 \\
+Reaction $s_{\Delta}$ AUC & 53.31 & 59.35 & 62.92 & \textbf{68.61} & 61.10 & 62.80 \\
+\bottomrule
+\end{tabular}
+\caption{Natural-polarity AUC in percent using pixel reconstruction error. Reconstruction AUC below $50\%$ indicates that morphs reconstruct better than bona fide images.}
+\label{tab:react}
+\end{table}
+
+
+\section{Discussion}
+\paragraph{Identity conditioning does not improve reconstruction MAD.}
+The ElasticFace vector uses the model's intended conditioning pathway, but it does not produce the expected separation. Identity conditioning is slightly worse at shallow noise and becomes clearly worse as corruption grows. One reason may be that morphs still produce valid face-recognition embeddings, so the conditioning vector is not necessarily inconsistent with the image. The reaction score nevertheless confirms that identity guidance affects morphs.
+
+\paragraph{Most of the useful signal is already present at $t^{*}{=}0$.}
+The autoencoder slightly outperforms both diffusion variants. The main cue therefore appears to come from image properties such as smoothness, resampling, or loss of fine texture that affect VQGAN reconstruction. Shallow diffusion adds little, while deeper diffusion removes useful discriminative detail.
+
+\paragraph{Limitations.}
+Only $185$ bona fide images are available, so the $1\%$ operating points are coarse. Processing differences between bona fide and attack images may also introduce resampling cues. The fixed noise tensor makes deep-noise estimates sensitive to one realization, and the study covers only one dataset and one pretrained checkpoint.
+
+\section{Conclusion}
+We evaluated a training-free MAD pipeline based on timestep-matched latent diffusion reconstruction. The original hypothesis was not supported. Morphs reconstruct more accurately than bona fide images, and identity conditioning does not improve detection. At the best diffusion depth it gives $9.63\%$ EER, compared with $9.51\%$ for the empty context, while the autoencoder is best at $9.26\%$. Identity guidance does produce a weaker, correctly oriented reaction score with $68.61\%$ AUC. Overall, the dominant signal comes from autoencoder reconstruction characteristics rather than identity-conditioned denoising.
+
+\clearpage
+\begin{thebibliography}{9}
+\bibitem{negfacediff} E.~Caldeira, N.~Damer, F.~Boutros.
+\emph{NegFaceDiff: The Power of Negative Context in Identity-Conditioned
+Diffusion for Synthetic Face Generation.} ICCV Workshops, 2025.
+\bibitem{idiffface} F.~Boutros, J.~H.~Grebe, A.~Kuijper, N.~Damer.
+\emph{IDiff-Face: Synthetic-based Face Recognition through Fizzy
+Identity-Conditioned Diffusion Models.} ICCV, 2023.
+\bibitem{synmad} M.~Huber et al.
+\emph{SYN-MAD 2022: Competition on Face Morphing Attack Detection Based on
+Privacy-aware Synthetic Training Data.} IJCB, 2022.
+\bibitem{maddpm} M.~Ivanovska, V.~\v{S}truc.
+\emph{Face Morphing Attack Detection with Denoising Diffusion Probabilistic
+Models.} IWBF, 2023. arXiv:2306.15733.
+\bibitem{ldm} R.~Rombach, A.~Blattmann, D.~Lorenz, P.~Esser, B.~Ommer.
+\emph{High-Resolution Image Synthesis with Latent Diffusion Models.} CVPR, 2022.
+\bibitem{ddim} J.~Song, C.~Meng, S.~Ermon.
+\emph{Denoising Diffusion Implicit Models.} ICLR, 2021.
+\bibitem{elasticface} F.~Boutros, N.~Damer, F.~Kirchbuchner, A.~Kuijper.
+\emph{ElasticFace: Elastic Margin Loss for Deep Face Recognition.} CVPRW, 2022.
+\bibitem{mtcnn} K.~Zhang, Z.~Zhang, Z.~Li, Y.~Qiao.
+\emph{Joint Face Detection and Alignment Using Multitask Cascaded Convolutional
+Networks.} IEEE SPL, 2016.
+\end{thebibliography}
+
+\appendix
+\section{Implementation details and reproducibility}
+\sloppy
+
+\paragraph{Environment and hardware.}
+All experiments were run in one Conda environment with Python 3.10.20, PyTorch 2.0.1+cu118, PyTorch-Lightning 1.9.5, Hydra/OmegaConf, and \texttt{facenet-pytorch} for MTCNN. NVIDIA RTX A5000 GPUs were used. One GPU is sufficient for a single experiment, while the depth sweep was distributed across four GPUs. Latents and identity embeddings were extracted once and cached, so each later run only required denoising the stored latents.
+
+\paragraph{Diffusion model.}
+We load \texttt{DM\_CASIA\_cpd25} from \texttt{ema\_averaged\_model.ckpt} together with its original training configuration. The model is the IDiff-Face conditional U-Net with cross-attention conditioning, $T{=}1000$, a linear diffusion schedule, a $3{\times}32{\times}32$ latent, and a $512$-dimensional identity context. Negative-context guidance is disabled by setting $w{=}0$, \texttt{method=none}, and \texttt{adaptive=False}. Training used $25\%$ per-component dropout on the projected context. This dropout is inactive during inference, so the full identity embedding is available to the model. All reconstruction runs use \texttt{eval()} mode and \texttt{torch.no\_grad()}.
+
+\paragraph{Autoencoder.}
+The frozen first stage is the FFHQ-256 VQ model from the CompVis latent-diffusion release. Its encoder and decoder weights load into the repository interfaces without missing or unexpected keys and pass an encode-decode round-trip test. The same decoder is used for every reconstruction setting, so the decoder itself does not create a difference between the empty and identity-conditioned runs.
+
+\paragraph{Identity encoder.}
+Identity vectors are produced using ElasticFace-Arc IResNet-100 with the public \texttt{295672backbone.pth} weights. These are the same identity features used by IDiff-Face to construct its training contexts. All $925$ tensors load correctly, with no missing or unexpected entries. A $112{\times}112$ input produces a $512$-dimensional feature, which is normalized to unit L2 norm. Each aligned crop is converted to RGB and scaled to $[-1,1]$ using $(x/255-0.5)/0.5$, matching the repository's face-recognition pipeline. All $4254$ images produced valid embeddings and the mean normalized feature norm was $1.0000$.
+
+\paragraph{Alignment.}
+Every image is aligned using MTCNN with \texttt{select\_largest=True}, \texttt{min\_face\_size=60}, and \texttt{post\_process=False}. A similarity transform maps the detected landmarks to the ArcFace $112$ template through \texttt{norm\_crop}. The aligned image is then resized to $128{\times}128$ for the diffusion model, while the $112{\times}112$ crop is used directly by the identity encoder. All $4254$ images were aligned successfully.
+
+\paragraph{Timestep-matched reconstruction.}
+The cached latent is corrupted using the model's training forward process,
+$z_{t^{*}}=\sqrt{\bar\alpha_{t^{*}}}\,z+\sqrt{1-\bar\alpha_{t^{*}}}\,\varepsilon$.
+A custom deterministic DDIM loop then begins at $t^{*}$ and steps to zero with stride $\texttt{skip}=1000/200=5$. A depth $t^{*}$ therefore uses approximately $t^{*}/5$ denoising steps. The repository's DDIM update is unchanged, but it is applied only to the sub-schedule from $t^{*}$ to zero. This design ensures that reconstruction approaches the autoencoder round trip as $t^{*}$ approaches zero. Starting from the full diffusion horizon would not have this property. One fixed noise tensor with seed 42 is shared across all images and contexts, so differences between empty and identity-conditioned reconstruction are caused by the conditioning input rather than by different noise samples.
+
+\paragraph{Configurations, scores, and metrics.}
+The empty and identity-conditioned experiments share the same checkpoint, image order, noise tensor, schedule, decoder, and scoring code. They differ only in whether the context is empty or set to $f_{\mathrm{ElasticArc}}(x)$. A control test confirmed that changing the context changes the reconstruction, showing that the U-Net uses the supplied identity information. We store pixel MSE, latent MSE, autoencoder MSE, and the identity-reaction score $s_{\Delta}=e_{\text{ident}}-e_{\text{empty}}$ for $t^{*}\in\{50,100,150,250,400,600,700,800,900,995\}$. EER, ROC-AUC, APCER at fixed BPCER, and BPCER at fixed APCER are computed directly from the stored scores. Because raw reconstruction error gives AUC below $50\%$, the same inverted attack score $s_{\text{attack}}=-e$ is used throughout the main detection analysis.
+
+\paragraph{Code and artifacts.}
+\texttt{align\_mad22.py} performs alignment. \texttt{extract\_arc\_embeddings.py} extracts ElasticFace-Arc features and stores them in \texttt{MAD22/arc\_embeddings.pt}. \texttt{mad\_detect.py} performs reconstruction and scoring, with \texttt{--emb\_file} enabling identity conditioning. \texttt{mad\_metrics.py} computes the reported metrics. Per-image scores are stored under \texttt{MAD22/mad\_scores/} for the empty context and \texttt{MAD22/mad\_scores\_arc/} for identity conditioning.
+
+\end{document}
