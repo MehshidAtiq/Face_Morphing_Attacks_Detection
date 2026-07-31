@@ -93,14 +93,16 @@ def load_batch(root, relpaths, device):
 # ---------------------------------------------------------------- diffusion ops
 
 @torch.no_grad()
-def ddim_denoise_from(model, z_t, t_star, skip):
-    """DDIM denoise z_{t*} -> z0_hat with empty context, replicating the exact
-    update rule of DenoisingDiffusionProbabilisticModel.original_sample_ddim."""
+def ddim_denoise_from(model, z_t, t_star, skip, context=None):
+    """DDIM denoise z_{t*} -> z0_hat, replicating the exact update rule of
+    DenoisingDiffusionProbabilisticModel.original_sample_ddim. `context` is the
+    per-image identity embedding [B,512] (ElasticFace-Arc); pass None for the
+    empty (unconditional) run."""
     x_t = z_t
     n = x_t.shape[0]
     for i in reversed(range(0, t_star + 1, skip)):
         t = torch.full((n,), i, device=x_t.device, dtype=torch.long)
-        model_output = model.eps_model(x_t, t, None, None)
+        model_output = model.eps_model(x_t, t, context, None)
 
         prev_timestep = i - skip
         alpha_prod_t = model.alpha_bars[i].item()
@@ -124,7 +126,13 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--aligned_root", default=ojoin("MAD22", "aligned_128"))
     ap.add_argument("--ckpt_dir", default=ojoin(REPO, "DM_CASIA_cpd25"))
-    ap.add_argument("--out_dir", default=ojoin("MAD22", "mad_scores"))
+    ap.add_argument("--emb_file", default=None,
+                    help="ElasticFace-Arc embeddings dict {relpath:[512]} from "
+                         "extract_arc_embeddings.py; if given, denoising is "
+                         "identity-conditioned instead of empty context")
+    ap.add_argument("--out_dir", default=None,
+                    help="default MAD22/mad_scores (empty) or "
+                         "MAD22/mad_scores_arc (identity-conditioned)")
     ap.add_argument("--t_stars", default="50,100,150,250,400,600",
                     help="comma-separated noise depths (0..999)")
     ap.add_argument("--ddim_step", type=int, default=200,
@@ -136,7 +144,17 @@ def main():
     args = ap.parse_args()
 
     device = "cuda:0"
+    id_cond = args.emb_file is not None
+    if args.out_dir is None:
+        args.out_dir = ojoin("MAD22", "mad_scores_arc" if id_cond else "mad_scores")
     os.makedirs(args.out_dir, exist_ok=True)
+    print(f"context mode: {'ElasticFace-Arc identity-conditioned' if id_cond else 'empty (unconditional)'}"
+          f" -> {args.out_dir}")
+
+    emb = None
+    if id_cond:
+        emb = torch.load(args.emb_file)   # {relpath: float32[512]}
+        print(f"loaded {len(emb)} identity embeddings from {args.emb_file}")
 
     model = load_diffusion_model(args.ckpt_dir, device)
     enc, dec = load_autoencoder(device)
@@ -147,6 +165,12 @@ def main():
 
     items = list_images(args.aligned_root)
     print(f"{len(items)} images under {args.aligned_root}")
+
+    if emb is not None:
+        missing = [rp for rp, _ in items if rp not in emb]
+        if missing:
+            print(f"WARNING: {len(missing)} images lack an embedding "
+                  f"(e.g. {missing[:3]}); using zero context for them")
 
     # shared fixed noise -> identical corruption for every image
     g = torch.Generator(device="cpu").manual_seed(args.seed)
@@ -184,7 +208,13 @@ def main():
 
                 eps = eps_single.expand(z.shape[0], -1, -1, -1)
                 z_t = sa * z + s1a * eps
-                z0_hat = ddim_denoise_from(model, z_t, t_star, skip)
+                ctx = None
+                if emb is not None:
+                    ctx = torch.stack([
+                        torch.as_tensor(emb[rp], dtype=torch.float32) if rp in emb
+                        else torch.zeros(512)
+                        for rp, _ in chunk]).to(device)
+                z0_hat = ddim_denoise_from(model, z_t, t_star, skip, context=ctx)
 
                 lat_mse = per_image_mse(z0_hat, z).cpu().numpy()
                 pix_mse = per_image_mse(dec(z0_hat), x).cpu().numpy()

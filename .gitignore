@@ -7,6 +7,18 @@ DM_CASIA_cpd25/
 *.pt
 *.pth
 *.ckpt
+weights/
+
+# --- LaTeX build artifacts ---
+*.aux
+*.fdb_latexmk
+*.fls
+*.out
+*.synctex.gz
+*.toc
+*.bbl
+*.blg
+report/*.log
 
 # --- generated samples, contexts, scores ---
 output/
